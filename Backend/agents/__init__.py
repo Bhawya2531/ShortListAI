@@ -24,6 +24,40 @@ import requests
 
 logger = logging.getLogger(__name__)
 
+
+# ── Cross-package import helper ──────────────────────────────────────────────
+# Backend/agents/ shadows the root agents/ package.  When code in Backend/ does
+#   from agents.context_agent import ...
+# Python resolves `agents` to *this* package (Backend/agents/) which has no
+# `context_agent` sub-package.  This helper loads the module by direct file
+# path so the root agents/ package is used instead.
+def _import_root_agents_module(module_rel_path: str) -> Any:
+    """Import a module from the root ``agents/`` package by file path.
+
+    ``module_rel_path`` is the dotted path relative to ``agents/``, e.g.
+    ``"context_agent.cultural_extractor"``.  Returns the loaded module.
+    """
+    import importlib.util
+    from pathlib import Path
+
+    _root = Path(__file__).resolve().parents[2]  # project root
+    _module_file = _root / "agents" / module_rel_path.replace(".", "/")
+    # try .py first, then /__init__.py
+    _py_path = str(_module_file.with_suffix(".py"))
+    _init_path = str(_module_file / "__init__.py")
+
+    _target = _py_path if Path(_py_path).is_file() else _init_path
+    _mod_name = f"root_agents.{module_rel_path}"
+    _spec = importlib.util.spec_from_file_location(_mod_name, _target)
+    if _spec is None:
+        raise ModuleNotFoundError(
+            f"Cannot find root agents/{module_rel_path} at {_target}"
+        )
+    _mod = importlib.util.module_from_spec(_spec)
+    _spec.loader.exec_module(_mod)  # type: ignore[union-attr]
+    return _mod
+
+
 # Read once at import time; can be overridden by setting GITHUB_TOKEN in the environment.
 _GITHUB_TOKEN: str = os.getenv("GITHUB_TOKEN", "")
 
@@ -538,25 +572,27 @@ def _groq_evaluate(candidate, job) -> dict[str, Any]:
             "Get your free API key at: https://console.groq.com"
         )
 
-    try:
-        from groq import Groq  # type: ignore
-        client = Groq(api_key=groq_key)
+    last_exc = None
+    for attempt in range(3):
+        try:
+            from groq import Groq  # type: ignore
+            client = Groq(api_key=groq_key)
 
-        candidate_skills = list({*(candidate.skills or []), *(candidate.resume_skills or [])})
-        github_summary = ""
-        if candidate.github_repos:
-            github_summary = (
-                f"GitHub: {candidate.github_repos} repos, {candidate.github_stars or 0} stars, "
-                f"top languages: {', '.join(candidate.github_top_languages or [])}. "
-            )
-        lc_summary = ""
-        if candidate.lc_easy is not None:
-            lc_summary = (
-                f"LeetCode: {candidate.lc_easy} easy, {candidate.lc_medium or 0} medium, "
-                f"{candidate.lc_hard or 0} hard solved. "
-            )
+            candidate_skills = list({*(candidate.skills or []), *(candidate.resume_skills or [])})
+            github_summary = ""
+            if candidate.github_repos:
+                github_summary = (
+                    f"GitHub: {candidate.github_repos} repos, {candidate.github_stars or 0} stars, "
+                    f"top languages: {', '.join(candidate.github_top_languages or [])}. "
+                )
+            lc_summary = ""
+            if candidate.lc_easy is not None:
+                lc_summary = (
+                    f"LeetCode: {candidate.lc_easy} easy, {candidate.lc_medium or 0} medium, "
+                    f"{candidate.lc_hard or 0} hard solved. "
+                )
 
-        prompt = f"""You are an expert technical recruiter. Evaluate the following candidate against the job description.
+            prompt = f"""You are an expert technical recruiter. Evaluate the following candidate against the job description.
 
 JOB TITLE: {job.title}
 JOB DESCRIPTION: {(job.description or '')[:1000]}
@@ -579,50 +615,66 @@ Respond with a JSON object (no markdown, no explanation, just raw JSON) with the
   "why_fit": "<2-3 sentence explanation>"
 }}"""
 
-        response = client.chat.completions.create(
-            model="llama-3.3-70b-versatile",
-            messages=[{"role": "user", "content": prompt}],
-            temperature=0.2,
-            max_tokens=512,
-        )
-        raw = response.choices[0].message.content.strip()
-
-        # Strip markdown code fences if present
-        if raw.startswith("```"):
-            raw = raw.split("```")[1]
-            if raw.startswith("json"):
-                raw = raw[4:]
-        raw = raw.strip()
-
-        import json
-        parsed = json.loads(raw)
-
-        base_result = {
-            "score": float(max(0, min(100, int(parsed.get("score", 50))))),
-            "recommendation": "YES" if str(parsed.get("recommendation", "NO")).upper() == "YES" else "NO",
-            "strengths": [str(s) for s in (parsed.get("strengths") or [])[:6]],
-            "gaps": [str(g) for g in (parsed.get("gaps") or [])[:6]],
-            "why_fit": str(parsed.get("why_fit", "")),
-        }
-
-        try:
-            from agents.context_agent.cultural_extractor import extract_cultural_dna
-            cultural_dna = extract_cultural_dna(
-                job_description=(job.description or "") + " " + " ".join(job.skills_required or []),
-                evidence=None,
-                company_name=job.company or "Company",
+            response = client.chat.completions.create(
+                model="llama-3.3-70b-versatile",
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.2,
+                max_tokens=512,
             )
-            cultural_dna["candidate_name"] = candidate.user.full_name if candidate.user else ""
-            base_result["cultural_dna"] = cultural_dna
-        except Exception as cdna_err:
-            logger.warning("Cultural DNA extraction failed: %s", cdna_err)
-            base_result["cultural_dna"] = {}
+            raw = response.choices[0].message.content.strip()
+            if raw.startswith("```"):
+                raw = raw.split("```")[1]
+                if raw.startswith("json"):
+                    raw = raw[4:]
+            raw = raw.strip()
 
-        return base_result
-    except Exception as exc:
-        logger.error("Groq evaluation failed: %s", exc)
-        raise ValueError(f"AI evaluation failed: {exc}. Check GROQ_API_KEY and try again.")
+            import json
+            parsed = json.loads(raw)
+            base_result = {
+                "score": float(max(0, min(100, int(parsed.get("score", 50))))),
+                "recommendation": "YES" if str(parsed.get("recommendation", "NO")).upper() == "YES" else "NO",
+                "strengths": [str(s) for s in (parsed.get("strengths") or [])[:6]],
+                "gaps": [str(g) for g in (parsed.get("gaps") or [])[:6]],
+                "why_fit": str(parsed.get("why_fit", "")),
+            }
 
+            try:
+                from agents.context_agent.cultural_extractor import extract_cultural_dna
+            except ModuleNotFoundError:
+                logger.warning(
+                    "agents.context_agent not found via normal import "
+                    "(Backend/agents/ shadows root agents/) — loading via direct path"
+                )
+                _mod = _import_root_agents_module("context_agent.cultural_extractor")
+                extract_cultural_dna = _mod.extract_cultural_dna
+            except Exception as import_err:
+                logger.warning(
+                    "Unexpected error importing cultural_extractor: %s — trying direct path",
+                    import_err,
+                )
+                _mod = _import_root_agents_module("context_agent.cultural_extractor")
+                extract_cultural_dna = _mod.extract_cultural_dna
+
+            try:
+                cultural_dna = extract_cultural_dna(
+                    job_description=(job.description or "") + " " + " ".join(job.skills_required or []),
+                    evidence=None,
+                    company_name=job.company or "Company",
+                )
+                cultural_dna["candidate_name"] = candidate.user.full_name if candidate.user else ""
+                base_result["cultural_dna"] = cultural_dna
+            except Exception as cdna_err:
+                logger.warning("Cultural DNA extraction failed: %s", cdna_err)
+                base_result["cultural_dna"] = {}
+
+            return base_result
+        except Exception as exc:
+            last_exc = exc
+            logger.warning("Groq evaluation failed attempt %d/3: %s", attempt + 1, exc)
+            import time
+            time.sleep(1.5 * (attempt + 1))
+
+    raise ValueError(f"AI evaluation failed after retries: {last_exc}. Check GROQ_API_KEY and try again.")
 
 def _inclusion_enabled_for_job(job) -> bool:
     settings = getattr(job, "inclusion_settings", None) or {}
@@ -714,6 +766,7 @@ def _run_job_evaluation(app, evaluation_id: int) -> None:
         if not ev:
             return
 
+        logger.info("Evaluation started eval_id=%s candidate_id=%s job_id=%s", evaluation_id, ev.candidate_id, ev.job_id)
         ev.eval_status = "running"
         db.session.commit()
 
@@ -800,7 +853,7 @@ def _run_job_evaluation(app, evaluation_id: int) -> None:
                 # Don't fail the entire evaluation if feedback generation fails
             
         except Exception as exc:
-            logger.warning("Job evaluation error for eval %d: %s", evaluation_id, exc)
+            logger.warning("Evaluation failed eval_id=%s: %s", evaluation_id, exc)
             ev.eval_status = "error"
             ev.eval_error = str(exc)
             ev.recommendation = "PENDING"
@@ -808,8 +861,9 @@ def _run_job_evaluation(app, evaluation_id: int) -> None:
 
         total_time = time.time() - start_time
         logger.info(
-            "Job evaluation %d complete in %.2fs — score=%.1f rec=%s",
+            "Evaluation completed eval_id=%d in %.2fs score=%.1f rec=%s status=%s",
             evaluation_id, total_time, ev.score or 0, ev.recommendation,
+            ev.eval_status,
         )
 
 

@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useCallback, useRef, useMemo } from 'react'
 import {
   Search, RefreshCw, Github, Code2,
   CheckCircle2, XCircle, MessageSquare, Zap, BookOpen,
@@ -154,6 +154,7 @@ export default function RecruiterCandidates() {
   const [jobs, setJobs] = useState<Job[]>([])
   const [selectedJobId, setSelectedJobId] = useState<number | ''>('')
   const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
   const [search, setSearch] = useState('')
   const [skillFilter, setSkillFilter] = useState('')
   const [minScore, setMinScore] = useState(0)
@@ -177,15 +178,21 @@ export default function RecruiterCandidates() {
   const [msgModal, setMsgModal] = useState<{ userId: number; name: string } | null>(null)
   const [msgBody, setMsgBody] = useState('')
   const [sendingMsg, setSendingMsg] = useState(false)
+  const fetchInFlightRef = useRef(false)
+  const latestReqIdRef = useRef(0)
 
   // ── Data fetching ───────────────────────────────────────────────────────────
   useEffect(() => {
     fetchCandidates()
     api.get('/jobs').then(r => setJobs(r.data.jobs)).catch(() => {})
-  }, [])
+  }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  const fetchCandidates = useCallback(async () => {
-    setLoading(true)
+  const fetchCandidates = useCallback(async (opts?: { force?: boolean; silent?: boolean }) => {
+    if (fetchInFlightRef.current && !opts?.force) return
+    fetchInFlightRef.current = true
+    const reqId = ++latestReqIdRef.current
+    if (!opts?.silent) setLoading(true)
+    setError(null)
     try {
       const params: Record<string, unknown> = {}
       if (skillFilter) params.skill = skillFilter
@@ -194,6 +201,7 @@ export default function RecruiterCandidates() {
       if (selectedJobId) params.job_id = selectedJobId
       // Use recruiter-scoped endpoint which returns applications for recruiter's jobs
       const res = await api.get('/recruiter/candidates', { params })
+      if (reqId !== latestReqIdRef.current) return
       // Backend returns list of applications — adapt to DashboardCandidate shape
       const apps = res.data.candidates || []
       const transformed = apps.map((a: any) => {
@@ -211,6 +219,8 @@ export default function RecruiterCandidates() {
           gaps: ev.gaps ?? [],
           why_fit: ev.why_fit ?? null,
           evaluated_at: ev.evaluated_at ?? null,
+          eval_status: ev.eval_status ?? null,
+          eval_error: ev.eval_error ?? null,
         } : null
         return {
           id: cand.id ?? a.candidate_id ?? a.id,
@@ -235,10 +245,36 @@ export default function RecruiterCandidates() {
       })
       setCandidates(transformed)
       setSelected(new Set()) // clear selection on refresh
-    } catch { /* ignore */ } finally { setLoading(false) }
+    } catch (e: any) {
+      if (reqId !== latestReqIdRef.current) return
+      setError(e?.response?.data?.error || 'Failed to load candidates')
+    } finally {
+      if (reqId === latestReqIdRef.current) {
+        fetchInFlightRef.current = false
+        if (!opts?.silent) setLoading(false)
+      }
+    }
   }, [skillFilter, minScore, actionFilter, selectedJobId])
 
-  useEffect(() => { fetchCandidates() }, [skillFilter, minScore, actionFilter, selectedJobId])
+  useEffect(() => {
+    const t = window.setTimeout(() => { fetchCandidates() }, 250)
+    return () => window.clearTimeout(t)
+  }, [fetchCandidates])
+
+  useEffect(() => {
+    const hasPending = candidates.some(c => {
+      const ev = c.latest_evaluation as (Evaluation & { eval_status?: string }) | null
+      return ev && (ev.eval_status === 'pending' || ev.eval_status === 'running')
+    })
+    if (!hasPending) return
+    const id = window.setInterval(() => { fetchCandidates({ silent: true }) }, 30000)
+    return () => window.clearInterval(id)
+  }, [candidates, fetchCandidates])
+
+  useEffect(() => {
+    const id = window.setInterval(() => { fetchCandidates({ silent: true }) }, 45000)
+    return () => window.clearInterval(id)
+  }, [fetchCandidates])
 
   // ── Keyboard shortcuts ──────────────────────────────────────────────────────
   useEffect(() => {
@@ -283,8 +319,35 @@ export default function RecruiterCandidates() {
     setEvaluating(key)
     try {
       await api.post('/evaluate', { candidate_id: candidateId, job_id: jobId })
+      setCandidates(prev => prev.map(c => c.id === candidateId ? {
+        ...c,
+        latest_evaluation: c.latest_evaluation ? {
+          ...c.latest_evaluation,
+          job_id: jobId,
+          eval_status: 'pending',
+          recommendation: 'PENDING',
+          score: null,
+          eval_error: null,
+        } as any : {
+          id: -1,
+          candidate_id: c.id,
+          job_id: jobId,
+          score: null,
+          recommendation: 'PENDING',
+          strengths: [],
+          gaps: [],
+          why_fit: null,
+          eval_status: 'pending',
+          eval_error: null,
+          recruiter_action: 'pending',
+          action_taken_at: null,
+          evaluated_at: null,
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+        } as any,
+      } : c))
       toast.success('AI evaluation started!')
-      fetchCandidates()
+      fetchCandidates({ silent: true, force: true })
     } catch (err: unknown) {
       const msg = (err as { response?: { data?: { error?: string } } })?.response?.data?.error
       toast.error(msg || 'Failed to start evaluation')
@@ -295,11 +358,16 @@ export default function RecruiterCandidates() {
     setActioning(evalId)
     try {
       await api.post(`/evaluations/${evalId}/action`, { action })
+      setCandidates(prev => prev.map(c => {
+        const ev = c.latest_evaluation as any
+        if (!ev || ev.id !== evalId) return c
+        return { ...c, latest_evaluation: { ...ev, recruiter_action: action } }
+      }))
       toast.success(
         action === 'shortlisted' ? 'Candidate shortlisted!' :
         action === 'rejected'    ? 'Candidate rejected' : 'Action reset',
       )
-      fetchCandidates()
+      fetchCandidates({ silent: true, force: true })
       if (detailModal) {
         const res = await api.get(`/candidates/${detailModal.candidate.id}/full`)
         setDetailModal(d => d ? { ...d, evaluations: res.data.evaluations } : null)
@@ -365,7 +433,7 @@ export default function RecruiterCandidates() {
     return r >= 20 ? 'high' : r >= 5 ? 'medium' : 'low'
   }
 
-  const filtered = candidates
+  const filtered = useMemo(() => candidates
     .filter(c => {
       if (search) {
         const q = search.toLowerCase()
@@ -381,7 +449,7 @@ export default function RecruiterCandidates() {
       if (sortBy === 'name') return a.full_name.localeCompare(b.full_name)
       if (sortBy === 'date') return (b.created_at || '').localeCompare(a.created_at || '')
       return (b.latest_evaluation?.score ?? -1) - (a.latest_evaluation?.score ?? -1)
-    })
+    }), [candidates, search, githubFilter, sortBy])
 
   const allSelected = filtered.length > 0 && selected.size === filtered.length
   const someSelected = selected.size > 0 && selected.size < filtered.length
@@ -533,6 +601,8 @@ export default function RecruiterCandidates() {
               <div className="flex items-center justify-center py-16">
                 <RefreshCw className="w-6 h-6 text-gray-400 animate-spin" />
               </div>
+            ) : error ? (
+              <div className="text-center py-10 text-red-500 text-sm">{error}</div>
             ) : filtered.length === 0 ? (
               <div className="text-center py-16 text-gray-400">No candidates found</div>
             ) : (
@@ -603,7 +673,9 @@ export default function RecruiterCandidates() {
                           <td className="px-4 py-3">
                             {ev?.score != null
                               ? <span className={cn('text-xs font-bold px-2 py-0.5 rounded-full', scoreBg(ev.score))}>{ev.score}%</span>
-                              : ev?.recommendation === 'PENDING'
+                              : (ev as (Evaluation & { eval_status?: string }))?.eval_status === 'error'
+                                ? <span className="text-xs text-red-500">Failed</span>
+                                : ev?.recommendation === 'PENDING'
                                 ? <span className="text-xs text-gray-400 flex items-center gap-1"><RefreshCw className="w-3 h-3 animate-spin" />…</span>
                                 : <span className="text-xs text-gray-300">—</span>}
                           </td>

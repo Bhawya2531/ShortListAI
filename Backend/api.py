@@ -77,7 +77,24 @@ def _ensure_cultural_dna(ev: CandidateJobEvaluation) -> bool:
         return False
 
     try:
-        from agents.context_agent.cultural_extractor import extract_cultural_dna
+        try:
+            from agents.context_agent.cultural_extractor import extract_cultural_dna
+        except ModuleNotFoundError:
+            current_app.logger.warning(
+                "agents.context_agent not found via normal import "
+                "(Backend/agents/ shadows root agents/) — loading via direct path"
+            )
+            from agents import _import_root_agents_module
+            _mod = _import_root_agents_module("context_agent.cultural_extractor")
+            extract_cultural_dna = _mod.extract_cultural_dna
+        except Exception as import_err:
+            current_app.logger.warning(
+                "Unexpected error importing cultural_extractor: %s — trying direct path",
+                import_err,
+            )
+            from agents import _import_root_agents_module
+            _mod = _import_root_agents_module("context_agent.cultural_extractor")
+            extract_cultural_dna = _mod.extract_cultural_dna
 
         evidence = _build_cultural_dna_evidence(ev.candidate)
         cultural_dna = extract_cultural_dna(
@@ -91,6 +108,65 @@ def _ensure_cultural_dna(ev: CandidateJobEvaluation) -> bool:
     except Exception as exc:
         current_app.logger.warning("Cultural DNA backfill failed for evaluation %s: %s", ev.id, exc)
         return False
+
+def _ensure_application_and_evaluation_for_pair(job: Job, candidate: Candidate) -> tuple[Application, CandidateJobEvaluation, bool]:
+    app_ = Application.query.filter_by(job_id=job.id, candidate_id=candidate.id).first()
+    ev = CandidateJobEvaluation.query.filter_by(job_id=job.id, candidate_id=candidate.id).first()
+    created = False
+    if not app_:
+        app_ = Application(job_id=job.id, candidate_id=candidate.id, status="applied")
+        db.session.add(app_)
+        created = True
+    if not ev:
+        ev = CandidateJobEvaluation(
+            job_id=job.id,
+            candidate_id=candidate.id,
+            eval_status="pending",
+            recommendation="PENDING",
+            recruiter_action="pending",
+        )
+        db.session.add(ev)
+        created = True
+    return app_, ev, created
+
+
+def _auto_link_job_candidates(job: Job) -> dict:
+    """
+    Atomic self-healing linker: every candidate-job pair gets both application + evaluation.
+    """
+    candidates = Candidate.query.all()
+    created_apps = 0
+    created_evals = 0
+    existing_pairs = 0
+    created_eval_ids: list[int] = []
+    for c in candidates:
+        app_ = Application.query.filter_by(job_id=job.id, candidate_id=c.id).first()
+        ev = CandidateJobEvaluation.query.filter_by(job_id=job.id, candidate_id=c.id).first()
+        if app_ and ev:
+            existing_pairs += 1
+            continue
+        if not app_:
+            db.session.add(Application(job_id=job.id, candidate_id=c.id, status="applied"))
+            created_apps += 1
+        if not ev:
+            ev = CandidateJobEvaluation(
+                job_id=job.id,
+                candidate_id=c.id,
+                eval_status="pending",
+                recommendation="PENDING",
+                recruiter_action="pending",
+            )
+            db.session.add(ev)
+            db.session.flush()
+            created_evals += 1
+            created_eval_ids.append(ev.id)
+    return {
+        "created_apps": created_apps,
+        "created_evals": created_evals,
+        "existing_pairs": existing_pairs,
+        "created_eval_ids": created_eval_ids,
+        "total_candidates": len(candidates),
+    }
 
 DEFAULT_AGENTS = [
     {"id": "evidence",  "name": "Evidence",  "desc": "Pulls real proof from GitHub, projects, portfolios", "status": "Active"},
@@ -1781,7 +1857,27 @@ def create_job(user):
         salary_max=data.get("salary_max"),
         is_active=data.get("is_active",True),
     )
-    db.session.add(job); db.session.commit()
+    created_eval_ids: list[int] = []
+    try:
+        db.session.add(job)
+        db.session.flush()
+        current_app.logger.info("[JobCreate] recruiter_id=%s job_id=%s title=%s", user.recruiter.id, job.id, job.title)
+        link_result = _auto_link_job_candidates(job)
+        created_eval_ids = link_result["created_eval_ids"]
+        db.session.commit()
+        current_app.logger.info(
+            "[JobCreate] linked job_id=%s total_candidates=%s created_apps=%s created_evals=%s existing_pairs=%s",
+            job.id, link_result["total_candidates"], link_result["created_apps"], link_result["created_evals"], link_result["existing_pairs"]
+        )
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("[JobCreate] transaction failed recruiter_id=%s title=%s", user.recruiter.id, job.title)
+        return jsonify({"error": "Failed to create and link job"}), 500
+    if created_eval_ids:
+        from agents import evaluate_candidate_for_job_async
+        from app import app as flask_app
+        for eval_id in created_eval_ids:
+            evaluate_candidate_for_job_async(flask_app, eval_id)
     return jsonify({"job": job_to_dict(job)}), 201
 
 @api_bp.get("/jobs/<int:job_id>")
@@ -2129,15 +2225,18 @@ def evaluate_candidate(user):
     job = db.session.get(Job, job_id)
     if not job: return jsonify({"error": "Job not found"}), 404
     if job.recruiter_id != user.recruiter.id: return jsonify({"error": "Forbidden"}), 403
-    ev = CandidateJobEvaluation.query.filter_by(candidate_id=candidate_id, job_id=job_id).first()
-    if ev:
+    try:
+        app_, ev, _ = _ensure_application_and_evaluation_for_pair(job, candidate)
+        if ev:
+            app_.status = app_.status or "applied"
+            app_.is_shortlisted = bool(ev.recruiter_action == "shortlisted")
         ev.eval_status = "pending"; ev.eval_error = None; ev.score = None
         ev.recommendation = "PENDING"; ev.strengths = []; ev.gaps = []; ev.why_fit = None; ev.nd_inclusion = {}; ev.evaluated_at = None
-    else:
-        ev = CandidateJobEvaluation(candidate_id=candidate_id, job_id=job_id,
-                                    eval_status="pending", recommendation="PENDING", recruiter_action="pending")
-        db.session.add(ev)
-    db.session.commit()
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("[Evaluate] failed candidate_id=%s job_id=%s", candidate_id, job_id)
+        return jsonify({"error": "Failed to start evaluation"}), 500
     from agents import evaluate_candidate_for_job_async
     from app import app as flask_app
     evaluate_candidate_for_job_async(flask_app, ev.id)
@@ -2293,15 +2392,18 @@ def express_interest(user, job_id):
     if not user.candidate: return jsonify({"error": "Candidate profile not found"}), 400
     job = db.session.get(Job, job_id)
     if not job or not job.is_active: return jsonify({"error": "Job not found"}), 404
-    existing = CandidateJobEvaluation.query.filter_by(candidate_id=user.candidate.id, job_id=job_id).first()
-    if existing: return jsonify({"evaluation": evaluation_to_dict(existing, include_job=True)}), 200
-    ev = CandidateJobEvaluation(candidate_id=user.candidate.id, job_id=job_id,
-                                eval_status="pending", recommendation="PENDING", recruiter_action="pending")
-    db.session.add(ev); db.session.flush()
-    _push_notification(job.recruiter.user.id, "application_received",
-        f"{user.full_name} expressed interest in {job.title}", "AI evaluation queued.",
-        f"/dashboard/candidates")
-    db.session.commit()
+    try:
+        app_, ev, created = _ensure_application_and_evaluation_for_pair(job, user.candidate)
+        if not created and ev:
+            return jsonify({"evaluation": evaluation_to_dict(ev, include_job=True)}), 200
+        _push_notification(job.recruiter.user.id, "application_received",
+            f"{user.full_name} expressed interest in {job.title}", "AI evaluation queued.",
+            f"/dashboard/candidates")
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("[ExpressInterest] failed candidate_id=%s job_id=%s", user.candidate.id, job_id)
+        return jsonify({"error": "Failed to express interest"}), 500
     from agents import evaluate_candidate_for_job_async
     from app import app as flask_app
     evaluate_candidate_for_job_async(flask_app, ev.id)
@@ -2541,6 +2643,16 @@ def recruiter_candidates(user):
     if not user.recruiter: return jsonify({"candidates": [], "total": 0})
     job_ids = [j.id for j in user.recruiter.jobs]
     if not job_ids: return jsonify({"candidates": [], "total": 0})
+    touched = False
+    for job_id in job_ids:
+        job = db.session.get(Job, job_id)
+        if not job:
+            continue
+        res = _auto_link_job_candidates(job)
+        if res["created_apps"] or res["created_evals"]:
+            touched = True
+    if touched:
+        db.session.commit()
     q = Application.query.filter(Application.job_id.in_(job_ids))
     if request.args.get("job_id"): q = q.filter_by(job_id=int(request.args.get("job_id")))
     if request.args.get("status"): q = q.filter_by(status=request.args.get("status"))
@@ -2559,6 +2671,35 @@ def recruiter_candidates(user):
             app_d["latest_evaluation"]["score"] = app_d["latest_evaluation"].get("score")
         out.append(app_d)
     return jsonify({"candidates": out, "total": len(out)})
+
+@api_bp.get("/jobs/<int:job_id>/candidates")
+@login_required
+def list_job_candidates(user, job_id):
+    err = _require_role(user, "recruiter")
+    if err: return err
+    job = db.session.get(Job, job_id)
+    if not job or not user.recruiter or job.recruiter_id != user.recruiter.id:
+        return jsonify({"error": "Not found"}), 404
+    try:
+        res = _auto_link_job_candidates(job)
+        if res["created_apps"] or res["created_evals"]:
+            current_app.logger.info(
+                "[JobCandidates] healed job_id=%s created_apps=%s created_evals=%s",
+                job_id, res["created_apps"], res["created_evals"]
+            )
+            db.session.commit()
+        apps = Application.query.filter_by(job_id=job_id).order_by(Application.created_at.desc()).all()
+        out = []
+        for a in apps:
+            d = application_to_dict(a, include_candidate=True, include_job=True)
+            ev = CandidateJobEvaluation.query.filter_by(candidate_id=a.candidate_id, job_id=a.job_id).first()
+            d["latest_evaluation"] = evaluation_to_dict(ev, include_job=True) if ev else None
+            out.append(d)
+        return jsonify({"candidates": out, "total": len(out)})
+    except Exception:
+        db.session.rollback()
+        current_app.logger.exception("[JobCandidates] failed for job_id=%s", job_id)
+        return jsonify({"error": "Failed to fetch job candidates"}), 500
 
 @api_bp.get("/candidates")
 @login_required

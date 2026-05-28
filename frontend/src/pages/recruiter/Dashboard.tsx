@@ -83,9 +83,24 @@ export default function RecruiterDashboard() {
   const [loading, setLoading] = useState(true)
 
   useEffect(() => {
-    api.get('/jobs')
-      .then(r => setJobs(r.data.jobs))
-      .finally(() => setLoading(false))
+    let cancelled = false
+    const load = async () => {
+      try {
+        const r = await api.get('/jobs')
+        if (!cancelled) setJobs(r.data.jobs)
+      } finally {
+        if (!cancelled) setLoading(false)
+      }
+    }
+    load()
+    const intervalId = window.setInterval(load, 15000)
+    const onFocus = () => { load() }
+    window.addEventListener('focus', onFocus)
+    return () => {
+      cancelled = true
+      window.clearInterval(intervalId)
+      window.removeEventListener('focus', onFocus)
+    }
   }, [])
 
   useEffect(() => {
