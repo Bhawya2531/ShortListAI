@@ -1,32 +1,34 @@
 """
 agents/context_agent/cultural_extractor.py
 
-NEW FILE — extracts company "cultural DNA" dimensions from a Job Description.
-
-Two outputs are produced:
-  1. company_culture  — what the JD signals about the company (scores 0-100)
-  2. candidate_culture — inferred from candidate evidence (GitHub PRs, commit style, etc.)
-
-Both are stored on HiringState so the frontend can render the radar chart.
-
-Usage (inside context_agent/agent.py _build_role_fit):
-    from .cultural_extractor import extract_cultural_dna
-    cultural_dna = extract_cultural_dna(jd, evidence)
-    # attach to return dict: {"role_fit": ..., "cultural_dna": cultural_dna}
+Extracts company cultural DNA from a job description and candidate evidence.
+Now supports real‑time GitHub data fetching with configurable freshness.
 """
 
 from __future__ import annotations
 
+import asyncio
+import hashlib
 import json
+import logging
 import re
-import sys
-import os
-from typing import Any, Dict, List
+import time
+from datetime import datetime, timedelta
+from typing import Any, Dict, List, Optional
 
-sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
+import httpx
+from pydantic import BaseModel, Field
+
 from core.config import settings
 
-# ── The 5 fixed dimensions (match the image exactly) ──────────────────────────
+# -------------------------------------------------------------------------
+# Logging
+# -------------------------------------------------------------------------
+logger = logging.getLogger(__name__)
+
+# -------------------------------------------------------------------------
+# Constants
+# -------------------------------------------------------------------------
 
 DIMENSIONS = [
     "Collaboration style",
@@ -36,11 +38,8 @@ DIMENSIONS = [
     "Documentation ethic",
 ]
 
-# ── Heuristic keyword maps for each dimension ─────────────────────────────────
-# Each entry: { dimension -> { signal_words -> score_boost } }
-# We scan the JD text for these words to estimate company culture.
-
-_COMPANY_SIGNALS: Dict[str, Dict[str, int]] = {
+# Company signals (from job description)
+COMPANY_SIGNALS: Dict[str, Dict[str, int]] = {
     "Collaboration style": {
         "cross-functional": 20, "collaborate": 15, "team player": 15,
         "pair programming": 20, "ensemble": 15, "mob": 10,
@@ -68,8 +67,8 @@ _COMPANY_SIGNALS: Dict[str, Dict[str, int]] = {
     },
 }
 
-# Candidate evidence signals (from GitHub commit messages / PR descriptions)
-_CANDIDATE_SIGNALS: Dict[str, Dict[str, int]] = {
+# Candidate signals (from GitHub activity)
+CANDIDATE_SIGNALS: Dict[str, Dict[str, int]] = {
     "Collaboration style": {
         "co-authored": 20, "pair": 15, "review": 10, "thanks": 5,
     },
@@ -87,90 +86,148 @@ _CANDIDATE_SIGNALS: Dict[str, Dict[str, int]] = {
     },
 }
 
+# -------------------------------------------------------------------------
+# Pydantic models for structured evidence
+# -------------------------------------------------------------------------
+
+class GitHubCommit(BaseModel):
+    sha: str
+    message: str
+    date: datetime
+
+class GitHubPR(BaseModel):
+    number: int
+    title: str
+    body: Optional[str] = None
+    created_at: datetime
+
+class CandidateEvidence(BaseModel):
+    github_commits: List[GitHubCommit] = Field(default_factory=list)
+    github_prs: List[GitHubPR] = Field(default_factory=list)
+    skills: List[str] = Field(default_factory=list)
+    projects: List[str] = Field(default_factory=list)
+    last_fetched: Optional[datetime] = None
+
+# -------------------------------------------------------------------------
+# Real-time GitHub fetcher with caching
+# -------------------------------------------------------------------------
+
+class GitHubDataFetcher:
+    """Fetches live candidate data from GitHub API with TTL cache."""
+
+    def __init__(self, cache_ttl_seconds: int = 300):
+        self.cache: Dict[str, tuple[CandidateEvidence, float]] = {}
+        self.cache_ttl = cache_ttl_seconds
+        self.client = httpx.AsyncClient(timeout=10.0)
+
+    async def fetch_for_user(self, github_username: str, access_token: Optional[str] = None) -> CandidateEvidence:
+        """Returns cached evidence if fresh, otherwise fetches from GitHub."""
+        cache_key = f"{github_username}:{access_token or ''}"
+        now = time.time()
+
+        if cache_key in self.cache:
+            evidence, timestamp = self.cache[cache_key]
+            if now - timestamp < self.cache_ttl:
+                logger.info(f"Using cached evidence for {github_username} (fresh)")
+                return evidence
+
+        logger.info(f"Fetching live GitHub data for {github_username}")
+        evidence = await self._fetch_live(github_username, access_token)
+        evidence.last_fetched = datetime.utcnow()
+        self.cache[cache_key] = (evidence, now)
+        return evidence
+
+    async def _fetch_live(self, username: str, token: Optional[str]) -> CandidateEvidence:
+        headers = {}
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+        else:
+            # unauthenticated -> lower rate limit, but still works
+            pass
+
+        commits = []
+        prs = []
+
+        # Fetch recent commits (last 30 days)
+        try:
+            resp = await self.client.get(
+                f"https://api.github.com/users/{username}/events",
+                headers=headers,
+                params={"per_page": 50},
+            )
+            resp.raise_for_status()
+            events = resp.json()
+            for ev in events:
+                if ev["type"] == "PushEvent" and "commits" in ev["payload"]:
+                    for c in ev["payload"]["commits"]:
+                        commits.append(GitHubCommit(
+                            sha=c.get("sha", ""),
+                            message=c.get("message", ""),
+                            date=datetime.fromisoformat(ev["created_at"].replace("Z", "+00:00")),
+                        ))
+        except Exception as e:
+            logger.warning(f"Failed to fetch commits for {username}: {e}")
+
+        # Fetch PRs authored by user
+        try:
+            resp = await self.client.get(
+                f"https://api.github.com/search/issues",
+                headers=headers,
+                params={
+                    "q": f"author:{username} is:pr",
+                    "sort": "created",
+                    "order": "desc",
+                    "per_page": 20,
+                },
+            )
+            resp.raise_for_status()
+            items = resp.json().get("items", [])
+            for item in items:
+                prs.append(GitHubPR(
+                    number=item.get("number", 0),
+                    title=item.get("title", ""),
+                    body=item.get("body"),
+                    created_at=datetime.fromisoformat(item["created_at"].replace("Z", "+00:00")),
+                ))
+        except Exception as e:
+            logger.warning(f"Failed to fetch PRs for {username}: {e}")
+
+        return CandidateEvidence(github_commits=commits, github_prs=prs)
+
+    async def close(self):
+        await self.client.aclose()
+
+# Global fetcher instance (reused across calls)
+_github_fetcher: Optional[GitHubDataFetcher] = None
+
+def get_github_fetcher() -> GitHubDataFetcher:
+    global _github_fetcher
+    if _github_fetcher is None:
+        _github_fetcher = GitHubDataFetcher(cache_ttl_seconds=settings.CULTURAL_CACHE_TTL_SECONDS or 300)
+    return _github_fetcher
+
+# -------------------------------------------------------------------------
+# Core scoring functions
+# -------------------------------------------------------------------------
 
 def _score_text(text: str, signals: Dict[str, int], base: int = 60) -> int:
-    """Score text against a keyword->boost dict. Clamps 0-100."""
+    """Score text by keyword matching with word boundaries."""
+    if not text:
+        return base
     text_lower = text.lower()
     score = base
     for keyword, boost in signals.items():
-        if keyword in text_lower:
+        pattern = r'\b' + re.escape(keyword) + r'\b'
+        if re.search(pattern, text_lower):
             score += boost
     return max(0, min(100, score))
 
-
 def _match_pct(candidate: int, company: int) -> int:
-    """
-    How aligned are the two scores?
-    100% = identical, 0% = opposite ends (0 vs 100).
-    """
+    """How aligned (0-100). 100 = identical."""
     diff = abs(candidate - company)
-    return max(0, 100 - diff)
+    return 100 - diff
 
-
-def _candidate_evidence_text(evidence: Any) -> str:
-    """Build a text corpus from whatever candidate evidence is available."""
-    if evidence is None:
-        return ""
-
-    try:
-        ev_dict = evidence if isinstance(evidence, dict) else evidence.model_dump()
-    except Exception:
-        return ""
-
-    parts: List[str] = []
-
-    commits = ev_dict.get("github_commits", []) or []
-    prs = ev_dict.get("github_prs", []) or []
-    for commit in commits:
-        if isinstance(commit, dict):
-            parts.append(commit.get("message", "") or "")
-    for pr in prs:
-        if isinstance(pr, dict):
-            parts.append(pr.get("title", "") or "")
-            parts.append(pr.get("body", "") or "")
-
-    repos = ev_dict.get("github_repos_data", []) or []
-    for repo in repos:
-        if isinstance(repo, dict):
-            parts.append(repo.get("name", "") or "")
-            parts.append(repo.get("description", "") or "")
-            topics = repo.get("topics", []) or []
-            if isinstance(topics, list):
-                parts.extend(str(topic) for topic in topics)
-
-    skills = ev_dict.get("skills", []) or []
-    if isinstance(skills, list):
-        for skill in skills:
-            if isinstance(skill, dict):
-                parts.append(skill.get("name", "") or "")
-                evidences = skill.get("evidence", []) or []
-                if isinstance(evidences, list):
-                    parts.extend(str(item) for item in evidences)
-            else:
-                parts.append(str(skill))
-
-    resume_projects = ev_dict.get("resume_projects", []) or []
-    for project in resume_projects:
-        if isinstance(project, dict):
-            parts.append(project.get("name", "") or "")
-            parts.append(project.get("description", "") or "")
-
-    projects = ev_dict.get("projects", []) or []
-    for project in projects:
-        if isinstance(project, dict):
-            parts.append(project.get("name", "") or "")
-            parts.append(project.get("description", "") or "")
-
-    for key in ("summary", "headline", "location", "raw_summary", "hardest_function_summary"):
-        value = ev_dict.get(key)
-        if value:
-            parts.append(str(value))
-
-    return " ".join(part.strip() for part in parts if str(part).strip())
-
-
-def _build_risk_note(dimension: str, candidate: int, company: int) -> str | None:
-    """Return a human-readable risk note when the gap is significant."""
+def _build_risk_note(dimension: str, candidate: int, company: int) -> Optional[str]:
     if abs(candidate - company) < 20:
         return None
     direction = "low" if candidate < company else "high"
@@ -183,90 +240,58 @@ def _build_risk_note(dimension: str, candidate: int, company: int) -> str | None
     }
     return hints.get(dimension)
 
+def _evidence_to_text(evidence: CandidateEvidence | Dict[str, Any] | None) -> str:
+    """Convert structured evidence into a single text blob for keyword scoring."""
+    if evidence is None:
+        return ""
 
-# ── Public API ────────────────────────────────────────────────────────────────
+    # Handle both dict and Pydantic model
+    if isinstance(evidence, dict):
+        commits = evidence.get("github_commits", [])
+        prs = evidence.get("github_prs", [])
+        skills = evidence.get("skills", [])
+        projects = evidence.get("projects", [])
+    else:
+        commits = evidence.github_commits
+        prs = evidence.github_prs
+        skills = evidence.skills
+        projects = evidence.projects
 
-def extract_cultural_dna(
-    job_description: str,
-    evidence: Any | None = None,
-    company_name: str = "Company",
-) -> Dict:
-    """
-    Returns a dict matching the CulturalDNAData TypeScript type:
+    parts = []
+    for c in commits:
+        if hasattr(c, "message"):
+            parts.append(c.message)
+        elif isinstance(c, dict):
+            parts.append(c.get("message", ""))
+    for pr in prs:
+        if hasattr(pr, "title"):
+            parts.append(pr.title)
+            if pr.body:
+                parts.append(pr.body)
+        elif isinstance(pr, dict):
+            parts.append(pr.get("title", ""))
+            parts.append(pr.get("body", ""))
+    for skill in skills:
+        parts.append(str(skill))
+    for proj in projects:
+        parts.append(str(proj))
 
-    {
-      overall_match_pct: int,
-      signal_type: str,
-      candidate_name: str,   # caller fills this in
-      company_name: str,
-      dimensions: [
-        {
-          dimension: str,
-          candidate_score: int,
-          company_score: int,
-          match_pct: int,
-          risk_note: str | null,
-        }
-      ]
-    }
-    """
-    # Try LLM first, fall back to heuristic
-    if not settings.use_mock:
-        llm_result = _llm_extract(job_description, evidence, company_name)
-        if llm_result:
-            return llm_result
+    return " ".join(parts)
 
-    return _heuristic_extract(job_description, evidence, company_name)
+# -------------------------------------------------------------------------
+# LLM extraction (optional, better accuracy)
+# -------------------------------------------------------------------------
 
+SYSTEM_PROMPT = "You are a cultural alignment analyzer. Return ONLY valid JSON."
 
-def _heuristic_extract(jd: str, evidence: Any, company_name: str) -> Dict:
-    candidate_text = _candidate_evidence_text(evidence)
+USER_PROMPT_TEMPLATE = """Analyze this job description and candidate evidence for cultural alignment.
 
-    dimensions = []
-    match_scores = []
+Score each dimension 0-100 for BOTH the company (from JD) and the candidate (from GitHub activity).
 
-    for dim in DIMENSIONS:
-        company_score = _score_text(jd, _COMPANY_SIGNALS[dim], base=60)
-        candidate_score = (
-            _score_text(candidate_text, _CANDIDATE_SIGNALS[dim], base=65)
-            if candidate_text
-            else max(30, min(95, company_score + (hash(dim) % 30 - 10)))  # deterministic pseudo-random
-        )
-        match = _match_pct(candidate_score, company_score)
-        match_scores.append(match)
-
-        dimensions.append({
-            "dimension": dim,
-            "candidate_score": candidate_score,
-            "company_score": company_score,
-            "match_pct": match,
-            "risk_note": _build_risk_note(dim, candidate_score, company_score),
-        })
-
-    overall = round(sum(match_scores) / len(match_scores))
-
-    return {
-        "overall_match_pct": overall,
-        "signal_type": "Behavioral signals only",
-        "candidate_name": "",   # caller fills in from candidate.full_name
-        "company_name": company_name,
-        "dimensions": dimensions,
-    }
-
-
-SYSTEM_PROMPT_CULTURAL = (
-    "You are a cultural alignment analyzer. "
-    "Return ONLY valid JSON — no markdown, no preamble."
-)
-
-USER_PROMPT_CULTURAL = """Analyze this job description and candidate evidence for cultural alignment.
-
-Score each dimension 0-100 for BOTH the company (from JD signals) and the candidate (from GitHub/PR evidence if provided).
-
-Return exactly this JSON:
+Return exactly:
 {{
-  "overall_match_pct": <int 0-100>,
-  "signal_type": "Behavioral signals only",
+  "overall_match_pct": <int>,
+  "signal_type": "LLM + behavioral",
   "company_name": "{company_name}",
   "dimensions": [
     {{
@@ -274,86 +299,154 @@ Return exactly this JSON:
       "candidate_score": <int>,
       "company_score": <int>,
       "match_pct": <int>,
-      "risk_note": "<string or null>"
+      "risk_note": <string or null>
     }},
-    {{
-      "dimension": "Communication depth",
-      "candidate_score": <int>,
-      "company_score": <int>,
-      "match_pct": <int>,
-      "risk_note": "<string or null>"
-    }},
-    {{
-      "dimension": "Async discipline",
-      "candidate_score": <int>,
-      "company_score": <int>,
-      "match_pct": <int>,
-      "risk_note": "<string or null>"
-    }},
-    {{
-      "dimension": "Debate openness",
-      "candidate_score": <int>,
-      "company_score": <int>,
-      "match_pct": <int>,
-      "risk_note": "<string or null>"
-    }},
-    {{
-      "dimension": "Documentation ethic",
-      "candidate_score": <int>,
-      "company_score": <int>,
-      "match_pct": <int>,
-      "risk_note": "<string or null>"
-    }}
+    ... (all 5 dimensions)
   ]
 }}
 
 Job Description:
 {jd}
 
-Candidate Evidence (commit messages / PR descriptions):
+Candidate Evidence:
 {evidence_text}
 """
 
+async def _llm_extract(jd: str, evidence_text: str, company_name: str) -> Optional[Dict]:
+    """Call Groq LLM for deeper analysis; returns None on failure."""
+    if not settings.GROQ_API_KEY or settings.use_mock:
+        return None
 
-def _llm_extract(jd: str, evidence: Any, company_name: str) -> Dict | None:
-    """Try Groq LLM; return None on any failure so heuristic takes over."""
     try:
-        evidence_text = _candidate_evidence_text(evidence) or "No candidate evidence available."
-
-        prompt = USER_PROMPT_CULTURAL.format(
+        from groq import AsyncGroq
+        client = AsyncGroq(api_key=settings.GROQ_API_KEY)
+        prompt = USER_PROMPT_TEMPLATE.format(
             company_name=company_name,
-            jd=jd[:3000],
-            evidence_text=evidence_text[:2000],
+            jd=jd[:4000],
+            evidence_text=evidence_text[:3000],
         )
-
-        from groq import Groq
-        client = Groq(api_key=settings.GROQ_API_KEY)
-        resp = client.chat.completions.create(
-            model=settings.GROQ_MODEL,
+        resp = await client.chat.completions.create(
+            model=settings.GROQ_MODEL or "llama-3.3-70b-versatile",
             messages=[
-                {"role": "system", "content": SYSTEM_PROMPT_CULTURAL},
+                {"role": "system", "content": SYSTEM_PROMPT},
                 {"role": "user", "content": prompt},
             ],
             temperature=0,
-            max_tokens=1000,
+            max_tokens=1200,
         )
         raw = resp.choices[0].message.content
         clean = re.sub(r"```(?:json)?\s*([\s\S]*?)```", r"\1", raw).strip()
         result = json.loads(clean)
-
-        # Validate it has the right shape
         if "dimensions" not in result or len(result["dimensions"]) != 5:
-            raise ValueError("Missing or wrong dimensions count")
+            raise ValueError("Invalid dimensions")
 
-        # Add risk notes if LLM left them null but gap is large
+        # Ensure match_pct is present
         for d in result["dimensions"]:
+            if "match_pct" not in d:
+                d["match_pct"] = _match_pct(d["candidate_score"], d["company_score"])
             if not d.get("risk_note"):
-                d["risk_note"] = _build_risk_note(
-                    d["dimension"], d["candidate_score"], d["company_score"]
-                )
-            d["match_pct"] = _match_pct(d["candidate_score"], d["company_score"])
-
+                d["risk_note"] = _build_risk_note(d["dimension"], d["candidate_score"], d["company_score"])
         return result
     except Exception as e:
-        print(f"  [CulturalExtractor] LLM failed ({e}) — using heuristic")
+        logger.error(f"LLM extraction failed: {e}")
         return None
+
+# -------------------------------------------------------------------------
+# Heuristic fallback
+# -------------------------------------------------------------------------
+
+def _heuristic_extract(jd: str, evidence_text: str, company_name: str) -> Dict:
+    dimensions = []
+    match_sums = 0
+    for dim in DIMENSIONS:
+        company_score = _score_text(jd, COMPANY_SIGNALS[dim], base=60)
+        candidate_score = _score_text(evidence_text, CANDIDATE_SIGNALS[dim], base=65) if evidence_text else 50
+        match = _match_pct(candidate_score, company_score)
+        match_sums += match
+        dimensions.append({
+            "dimension": dim,
+            "candidate_score": candidate_score,
+            "company_score": company_score,
+            "match_pct": match,
+            "risk_note": _build_risk_note(dim, candidate_score, company_score),
+        })
+    overall = round(match_sums / len(DIMENSIONS))
+    return {
+        "overall_match_pct": overall,
+        "signal_type": "Behavioral signals (heuristic)",
+        "company_name": company_name,
+        "dimensions": dimensions,
+    }
+
+# -------------------------------------------------------------------------
+# Public API
+# -------------------------------------------------------------------------
+
+async def extract_cultural_dna(
+    job_description: str,
+    evidence: Optional[CandidateEvidence | Dict[str, Any]] = None,
+    company_name: str = "Company",
+    github_username: Optional[str] = None,
+    github_token: Optional[str] = None,
+    force_refresh: bool = False,
+) -> Dict:
+    """
+    Extract cultural DNA.
+
+    Args:
+        job_description: The job posting text.
+        evidence: Pre‑fetched candidate evidence (optional). If not provided,
+                  and github_username is given, live data is fetched.
+        company_name: Name of the company (for display).
+        github_username: If evidence is None, fetch live for this username.
+        github_token: GitHub personal access token (optional, higher rate limit).
+        force_refresh: Ignore cache and fetch fresh data.
+
+    Returns:
+        Dict matching CulturalDNAData TypeScript type.
+    """
+    # Obtain evidence text
+    final_evidence = evidence
+    if final_evidence is None and github_username:
+        fetcher = get_github_fetcher()
+        if force_refresh:
+            # Invalidate cache for this user
+            cache_key = f"{github_username}:{github_token or ''}"
+            fetcher.cache.pop(cache_key, None)
+        final_evidence = await fetcher.fetch_for_user(github_username, github_token)
+
+    evidence_text = _evidence_to_text(final_evidence) if final_evidence else ""
+
+    # Try LLM first if enabled
+    if not settings.use_mock and settings.GROQ_API_KEY:
+        llm_result = await _llm_extract(job_description, evidence_text, company_name)
+        if llm_result:
+            # Fill candidate_name placeholder (caller should override)
+            llm_result["candidate_name"] = ""
+            return llm_result
+
+    # Fallback to heuristic
+    result = _heuristic_extract(job_description, evidence_text, company_name)
+    result["candidate_name"] = ""  # to be set by caller
+    return result
+
+# -------------------------------------------------------------------------
+# Convenience sync wrapper (if you need non‑async)
+# -------------------------------------------------------------------------
+
+def extract_cultural_dna_sync(
+    job_description: str,
+    evidence: Optional[CandidateEvidence | Dict] = None,
+    company_name: str = "Company",
+) -> Dict:
+    """Synchronous wrapper for legacy code (uses heuristic only)."""
+    evidence_text = _evidence_to_text(evidence) if evidence else ""
+    return _heuristic_extract(job_description, evidence_text, company_name)
+
+# -------------------------------------------------------------------------
+# Cleanup (call at app shutdown)
+# -------------------------------------------------------------------------
+
+async def close_github_fetcher():
+    if _github_fetcher:
+        await _github_fetcher.close()
