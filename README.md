@@ -67,30 +67,84 @@ Every decision is:
 # 🧠 System Architecture
 
 ```mermaid
-graph LR
-    A[Candidate] -->|Applies| B[FastAPI Backend]
-    B -->|Triggers| C[LangGraph Orchestrator]
+flowchart TD
+    A([🧑 Candidate]) -->|Applies| B
 
-    C --> D[Resume Parser Agent]
-    C --> E[Job Description Analyzer]
-    C --> F[Skill Matcher]
-    C --> G[Experience Evaluator]
-    C --> H[Cultural Fit Agent]
-    C --> I[Explanation Generator]
+    B["**FastAPI Backend**\nReceives & routes requests"]
+    B -->|Triggers| C
 
-    D --> J[Qdrant Vector Store]
+    C["**LangGraph Orchestrator**\nCoordinates all AI agents"]
+
+    C --> D["**Resume Parser**\nExtracts structured data"]
+    C --> E["**JD Analyzer**\nDecodes requirements"]
+    C --> F["**Skill Matcher**\nMaps skills to role"]
+    C --> G["**Experience Evaluator**\nAssesses work history"]
+    C --> H["**Cultural Fit Agent**\nValues alignment"]
+    C --> I["**Explanation Generator**\nGenerates reasoning"]
+
+    D --> J[("**Qdrant**\nVector store\nSemantic embeddings")]
     E --> J
     F --> J
     G --> J
     H --> J
 
-    I --> K[PostgreSQL]
+    I --> K[("**PostgreSQL**\nDecisions & results")]
 
-    K --> L[Recruiter Dashboard]
-    K --> M[Candidate Dashboard]
+    K --> L["**Recruiter Dashboard**\nReview & shortlist"]
+    K --> M["**Candidate Dashboard**\nStatus & feedback"]
 
-    L -->|Shortlist / Reject| B
+    L -->|"Shortlist / Reject"| B
+
+    %% Styles
+    classDef infra    fill:#E6F1FB,stroke:#185FA5,color:#0C447C
+    classDef orch     fill:#EEEDFE,stroke:#534AB7,color:#3C3489
+    classDef agent    fill:#E1F5EE,stroke:#0F6E56,color:#085041
+    classDef genagent fill:#FAECE7,stroke:#993C1D,color:#712B13
+    classDef store    fill:#E6F1FB,stroke:#185FA5,color:#0C447C
+    classDef dash     fill:#FAEEDA,stroke:#854F0B,color:#633806
+    classDef actor    fill:#F1EFE8,stroke:#5F5E5A,color:#444441
+
+    class A actor
+    class B infra
+    class C orch
+    class D,E,F,G,H agent
+    class I genagent
+    class J,K store
+    class L,M dash
 ```
+
+---
+
+## Component Overview
+
+| Layer | Component | Role |
+|---|---|---|
+| **Entry** | Candidate | Submits application |
+| **API** | FastAPI Backend | Receives requests, routes to orchestrator, applies recruiter decisions |
+| **Orchestration** | LangGraph Orchestrator | Coordinates all AI agents in parallel |
+| **Agents** | Resume Parser | Extracts structured candidate data from CV |
+| | JD Analyzer | Decodes job description requirements |
+| | Skill Matcher | Maps candidate skills to role requirements |
+| | Experience Evaluator | Assesses depth and relevance of work history |
+| | Cultural Fit Agent | Evaluates values and team alignment signals |
+| | Explanation Generator | Produces human-readable reasoning for decisions |
+| **Storage** | Qdrant Vector Store | Stores semantic embeddings for similarity search |
+| | PostgreSQL | Persists decisions, scores, and results |
+| **Output** | Recruiter Dashboard | Review shortlist, approve or reject candidates |
+| | Candidate Dashboard | View application status and feedback |
+
+---
+
+## Data Flow
+
+1. **Candidate applies** → FastAPI receives the submission
+2. **FastAPI triggers** the LangGraph orchestrator
+3. **Orchestrator fans out** to six agents running in parallel
+4. **Five analytical agents** (Resume Parser, JD Analyzer, Skill Matcher, Experience Evaluator, Cultural Fit) write embeddings to **Qdrant**
+5. **Explanation Generator** synthesises agent outputs and writes results to **PostgreSQL**
+6. **Dashboards** read from PostgreSQL — recruiters see ranked shortlists, candidates see status
+7. **Recruiter decisions** (shortlist / reject) feed back to FastAPI, closing the loop
+
 
 ### Components
 
@@ -411,11 +465,5 @@ Code Style:
 * Python → Black
 * TypeScript → Prettier
 
----
 
-# 📄 License
-
-This project is licensed under the MIT License.
-
-See the `LICENSE` file for details.
 
