@@ -40,7 +40,7 @@ Traditional hiring systems are broken:
 - **Bad hires** cost companies **over $17,000** on average.
 - **75% of resumes** are filtered out by ATS before a human ever sees them.
 - **88% of employers** admit that their ATS regularly rejects qualified candidates.
-- **1 in 5 people** are neurodivergent, yet their talent is frequently overlooked because of rigid keyword matching[reference:0][reference:1].
+- **1 in 5 people** are neurodivergent, yet their talent is frequently overlooked because of rigid keyword matching
 
 ShortList AI was built to fix these issues – moving from outdated keyword filters to **skills‑first, fairer, and smarter hiring**.
 
