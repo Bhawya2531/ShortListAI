@@ -176,6 +176,17 @@ Every evaluation includes:
 * Skill gaps
 * Detailed reasoning
 
+### Inclusive & Neurodiversity-Aware Hiring
+
+ShortList AI is designed to promote fair opportunities for all candidates, including neurodivergent individuals.
+
+* Focuses on skills and potential rather than keyword-heavy resumes
+* Reduces bias caused by traditional ATS filtering
+* Identifies transferable skills and non-traditional career paths
+* Generates explainable evaluations instead of opaque rejections
+* Encourages equitable candidate assessment through transparent AI reasoning
+* Helps recruiters discover overlooked talent from diverse backgrounds
+
 ### Recruiter Dashboard
 
 * Candidate ranking
